@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn enroll_is_idempotent_and_keeps_the_sponsor() {
         let mut r = Registry::new();
-        let id = r.enroll(PK_A, "t440", &["http://10.44.0.10:13305".into()], "home", Admission::Pending).unwrap();
+        let id = r.enroll(PK_A, "desk", &["http://10.0.0.10:13305".into()], "home", Admission::Pending).unwrap();
         r.entries.get_mut(&id).unwrap().sponsor =
             Some(SponsorSignature { sponsor_node_id: "head".into(), signature: "ab".into() });
         let id2 = r.enroll(PK_A, "t440 renamed", &[], "home", Admission::Accepted).unwrap();
