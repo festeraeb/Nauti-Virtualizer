@@ -9,9 +9,10 @@
 //!
 //! Framing is `rpc`'s: a u32 little-endian length and JSON; a Bytes response is followed by its raw payload.
 use crate::data::{ChunkSource, MappedFile};
+use crate::fabric_relay::{direct_endpoint, fabric_endpoint};
 use crate::rpc::{RpcTransportError, prefer_direct, read_frame, write_frame};
 
-use iroh::endpoint::{Connection, presets};
+use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,9 @@ use std::sync::{Arc, Mutex};
 
 /// ALPN of the data protocol.
 pub const DATA_ALPN: &[u8] = b"nauti-fabric/data/1";
+
+/// How long a direct (non-relay) data connect may take before it is given up.
+pub const DIRECT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A queue pair's numbers, as the control link carries them (gid as 32 hex digits).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,11 +211,7 @@ pub async fn serve_quic(
     server: Arc<DataServer>,
     secret_key: Option<SecretKey>,
 ) -> Result<(Router, EndpointAddr), RpcTransportError> {
-    let mut builder = Endpoint::builder(presets::N0);
-    if let Some(key) = secret_key {
-        builder = builder.secret_key(key);
-    }
-    let endpoint = builder.bind().await.map_err(|e| RpcTransportError::Iroh(e.to_string()))?;
+    let endpoint = fabric_endpoint(secret_key)?.bind().await.map_err(|e| RpcTransportError::Iroh(e.to_string()))?;
     endpoint.online().await;
     let addr = endpoint.addr();
     let router = Router::builder(endpoint).accept(DATA_ALPN, DataService(server)).spawn();
@@ -307,19 +307,39 @@ pub struct QuicDataClient {
 impl QuicDataClient {
     /// Connects over the server's direct addresses, or, with `relay`, over its relay alone.
     pub async fn connect(addr: EndpointAddr, relay: bool) -> Result<Self, RpcTransportError> {
-        let endpoint = Endpoint::bind(presets::N0).await.map_err(|e| RpcTransportError::Iroh(e.to_string()))?;
+        // The no-relay refusal needs no endpoint: check before binding (bind
+        // can block on relay DNS), so relay=true never makes a direct attempt.
         let addr = if relay {
             let a = relay_only(addr);
             if a.addrs.is_empty() {
                 return Err(RpcTransportError::Iroh("the server advertises no relay".into()));
             }
-            endpoint.online().await;
             a
         } else {
             prefer_direct(addr)
         };
-        let connection =
-            endpoint.connect(addr, DATA_ALPN).await.map_err(|e| RpcTransportError::Iroh(e.to_string()))?;
+        // A direct attempt binds an endpoint without relay and lookup, so it
+        // fails when no direct path works instead of ending on a relay.
+        let builder = if relay { fabric_endpoint(None)? } else { direct_endpoint(None)? };
+        let endpoint = builder.bind().await.map_err(|e| RpcTransportError::Iroh(e.to_string()))?;
+        if relay {
+            endpoint.online().await;
+        }
+        let attempt = if relay {
+            endpoint.connect(addr, DATA_ALPN).await.map_err(|e| RpcTransportError::Iroh(e.to_string()))
+        } else {
+            match tokio::time::timeout(DIRECT_CONNECT_TIMEOUT, endpoint.connect(addr, DATA_ALPN)).await {
+                Err(_) => Err(RpcTransportError::Timeout(DIRECT_CONNECT_TIMEOUT)),
+                Ok(result) => result.map_err(|e| RpcTransportError::Iroh(e.to_string())),
+            }
+        };
+        let connection = match attempt {
+            Ok(connection) => connection,
+            Err(error) => {
+                endpoint.close().await;
+                return Err(error);
+            }
+        };
         let (send, recv) = connection.open_bi().await.map_err(|e| RpcTransportError::Iroh(e.to_string()))?;
         Ok(Self { _endpoint: endpoint, connection, stream: DataStream::new(recv, send) })
     }
@@ -341,6 +361,99 @@ impl QuicDataClient {
     }
 }
 
+/// The bulk path's observability line: the file, its byte length and the path the connection took.
+pub fn bulk_path_line(file: &str, bytes: u64, relayed: bool, path: &str) -> String {
+    format!("bulk {file}: {bytes} bytes over {} ({path})", if relayed { "relay" } else { "direct" })
+}
+
+/// The bulk path's connect: the direct path first, and when that fails (timeout or error), the relay.
+pub async fn connect_direct_then_relay(addr: EndpointAddr) -> Result<QuicDataClient, RpcTransportError> {
+    match QuicDataClient::connect(addr.clone(), false).await {
+        Ok(client) => Ok(client),
+        Err(e) => {
+            tracing::warn!(error = %e, "data quic: direct connect failed; trying the relay");
+            QuicDataClient::connect(addr, true).await
+        }
+    }
+}
+
+/// How a data connection chooses between the direct path and the relay.
+///
+/// A transport capability only: it names no job or priority. A caller with
+/// its own policy (for example a runner that maps a job's priority) picks
+/// the variant. The tokens (`auto`, `completion-first`, `direct-only`) are
+/// the command-line and config form.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TransportPreference {
+    /// Direct first (bounded by [`DIRECT_CONNECT_TIMEOUT`]), then the relay:
+    /// [`connect_direct_then_relay`].
+    #[default]
+    Auto,
+    /// The relay as soon as the direct path is not immediate
+    /// ([`COMPLETION_FIRST_DIRECT_BUDGET`]): finishing matters more than
+    /// the faster path.
+    CompletionFirst,
+    /// Never the relay: fail when no direct path connects.
+    DirectOnly,
+}
+
+/// How long [`TransportPreference::CompletionFirst`] gives the direct path
+/// before it goes to the relay.
+pub const COMPLETION_FIRST_DIRECT_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+impl TransportPreference {
+    pub const fn token(self) -> &'static str {
+        match self {
+            TransportPreference::Auto => "auto",
+            TransportPreference::CompletionFirst => "completion-first",
+            TransportPreference::DirectOnly => "direct-only",
+        }
+    }
+}
+
+impl std::fmt::Display for TransportPreference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.token())
+    }
+}
+
+impl std::str::FromStr for TransportPreference {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(TransportPreference::Auto),
+            "completion-first" => Ok(TransportPreference::CompletionFirst),
+            "direct-only" => Ok(TransportPreference::DirectOnly),
+            other => Err(format!("unknown transport preference {other:?} (auto | completion-first | direct-only)")),
+        }
+    }
+}
+
+impl QuicDataClient {
+    /// Connects with the path choice `preference` names.
+    pub async fn connect_with(addr: EndpointAddr, preference: TransportPreference) -> Result<Self, RpcTransportError> {
+        match preference {
+            TransportPreference::DirectOnly => Self::connect(addr, false).await,
+            TransportPreference::Auto => connect_direct_then_relay(addr).await,
+            TransportPreference::CompletionFirst => {
+                match tokio::time::timeout(COMPLETION_FIRST_DIRECT_BUDGET, Self::connect(addr.clone(), false)).await {
+                    Ok(Ok(client)) => Ok(client),
+                    Ok(Err(error)) => {
+                        tracing::warn!("direct data connect failed ({error}); completion first: the relay");
+                        Self::connect(addr, true).await
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "no direct data path within {COMPLETION_FIRST_DIRECT_BUDGET:?}; completion first: the relay"
+                        );
+                        Self::connect(addr, true).await
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// One file over QUIC, as a [`ChunkSource`] for the bench (a runtime of its own drives the async client).
 pub struct QuicChunkSource {
     rt: tokio::runtime::Runtime,
@@ -353,6 +466,30 @@ impl QuicChunkSource {
     pub fn connect(addr: EndpointAddr, relay: bool, file: &str) -> io::Result<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         let client = rt.block_on(QuicDataClient::connect(addr, relay)).map_err(io::Error::other)?;
+        Ok(Self { rt, client, file: file.into(), relay })
+    }
+
+    /// The bulk path: the direct path first, the relay when that fails ([`connect_direct_then_relay`]).
+    pub fn connect_auto(addr: EndpointAddr, file: &str) -> io::Result<Self> {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let mut client = rt.block_on(connect_direct_then_relay(addr)).map_err(io::Error::other)?;
+        let bytes = rt.block_on(client.stream.stat(file)).map_err(io::Error::other)?;
+        tracing::info!("{}", bulk_path_line(file, bytes, client.is_relayed(), &client.path()));
+        let relay = client.is_relayed();
+        Ok(Self { rt, client, file: file.into(), relay })
+    }
+
+    /// The bulk path with the path choice `preference` names (Auto is
+    /// [`Self::connect_auto`]). Logs the same one line after the connect.
+    pub fn connect_with(addr: EndpointAddr, preference: TransportPreference, file: &str) -> io::Result<Self> {
+        if preference == TransportPreference::Auto {
+            return Self::connect_auto(addr, file);
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let mut client = rt.block_on(QuicDataClient::connect_with(addr, preference)).map_err(io::Error::other)?;
+        let bytes = rt.block_on(client.stream.stat(file)).map_err(io::Error::other)?;
+        tracing::info!("{}", bulk_path_line(file, bytes, client.is_relayed(), &client.path()));
+        let relay = client.is_relayed();
         Ok(Self { rt, client, file: file.into(), relay })
     }
 

@@ -27,11 +27,12 @@ use std::time::Duration;
 
 use iroh::endpoint::{Connection, ConnectionError};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr, endpoint::presets};
+use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{info, warn};
 
+use crate::fabric_relay::{direct_endpoint, fabric_endpoint};
 use crate::rpc_auth::{AuthProvider, NoAuth, RequestContext};
 use crate::{Attachment, Fabric, FabricError, Lease, Resource, ResourceRequest};
 
@@ -139,6 +140,8 @@ pub enum RpcTransportError {
     Json(#[from] serde_json::Error),
     #[error("iroh transport error: {0}")]
     Iroh(String),
+    #[error("timed out after {0:?}")]
+    Timeout(Duration),
 }
 
 pub(crate) async fn write_frame<W: AsyncWriteExt + Unpin>(
@@ -299,11 +302,7 @@ pub async fn serve_with_identity(
     auth: Arc<dyn AuthProvider>,
     secret_key: Option<SecretKey>,
 ) -> Result<(Router, EndpointAddr), RpcTransportError> {
-    let mut builder = Endpoint::builder(presets::N0);
-    if let Some(key) = secret_key {
-        builder = builder.secret_key(key);
-    }
-    let endpoint = builder
+    let endpoint = fabric_endpoint(secret_key)?
         .bind()
         .await
         .map_err(|error| RpcTransportError::Iroh(error.to_string()))?;
@@ -315,16 +314,42 @@ pub async fn serve_with_identity(
     Ok((router, addr))
 }
 
-/// Private / CGNAT (Tailscale) address: reachable without the relay.
+/// Direct: LAN (10/8, 192.168/16), public IPv4, and global IPv6.
+/// Not direct: carrier NAT 100.64/10, 172.16/12 (docker bridges), loopback,
+/// link-local, multicast, unspecified, broadcast, documentation, and IPv6
+/// unique-local (fc00::/7) — for those the node's relay is kept.
 fn is_direct_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
-            o[0] == 10
-                || (o[0] == 192 && o[1] == 168)
+            // LAN ranges come first: is_private() also covers them.
+            if o[0] == 10 || (o[0] == 192 && o[1] == 168) {
+                return true;
+            }
+            if v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
                 || (o[0] == 100 && (64..128).contains(&o[1]))
+            {
+                return false;
+            }
+            true
         }
-        std::net::IpAddr::V6(_) => false,
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+            {
+                return false;
+            }
+            true
+        }
     }
 }
 
@@ -345,6 +370,9 @@ pub fn prefer_direct(addr: EndpointAddr) -> EndpointAddr {
     }
 }
 
+/// How long the control RPC's direct connect may take before it falls back to the relay.
+pub const CONTROL_DIRECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// A connected controller session, able to issue [`RpcRequest`]s against a
 /// remote agent and await matching [`RpcResponse`]s.
 pub struct AgentClient {
@@ -357,18 +385,75 @@ pub struct AgentClient {
 impl AgentClient {
     /// Connects to a remote fabric agent advertised at `addr`.
     pub async fn connect(addr: EndpointAddr) -> Result<Self, RpcTransportError> {
-        let endpoint = Endpoint::bind(presets::N0)
+        Self::connect_with_identity(addr, None).await
+    }
+
+    /// Like [`connect`](Self::connect), but presents a persistent Ed25519
+    /// identity, so a server running a trust registry can recognise (and
+    /// accept) this client. `None` uses a fresh identity per call.
+    pub async fn connect_with_identity(
+        addr: EndpointAddr,
+        secret_key: Option<SecretKey>,
+    ) -> Result<Self, RpcTransportError> {
+        // The direct attempt: an endpoint without relay and lookup, so it
+        // fails when no direct path works instead of ending on a relay.
+        let direct = direct_endpoint(secret_key.clone())?
+            .bind()
             .await
             .map_err(|error| RpcTransportError::Iroh(error.to_string()))?;
-        let connection = endpoint
-            .connect(prefer_direct(addr), ALPN)
-            .await
-            .map_err(|error| RpcTransportError::Iroh(error.to_string()))?;
+        let attempt = tokio::time::timeout(CONTROL_DIRECT_TIMEOUT, direct.connect(prefer_direct(addr.clone()), ALPN)).await;
+        let (endpoint, connection) = match attempt {
+            Ok(Ok(conn)) => (direct, conn),
+            Ok(Err(e)) => {
+                let why = e.to_string();
+                warn!(error = %why, "agent rpc: direct connect failed; trying the relay");
+                direct.close().await;
+                Self::connect_via_relay(secret_key, addr, why).await?
+            }
+            Err(_elapsed) => {
+                let why = format!("timed out after {CONTROL_DIRECT_TIMEOUT:?}");
+                warn!(error = %why, "agent rpc: direct connect failed; trying the relay");
+                direct.close().await;
+                Self::connect_via_relay(secret_key, addr, why).await?
+            }
+        };
+
         let (send, recv) = connection
             .open_bi()
             .await
             .map_err(|error| RpcTransportError::Iroh(error.to_string()))?;
         Ok(Self { endpoint, connection, send, recv })
+    }
+
+    /// Connect via the relay addresses of `addr`, on an endpoint with the
+    /// fabric relay.
+    async fn connect_via_relay(
+        secret_key: Option<SecretKey>,
+        addr: EndpointAddr,
+        why: String,
+    ) -> Result<(Endpoint, Connection), RpcTransportError> {
+        let relays: std::collections::BTreeSet<TransportAddr> = addr
+            .addrs
+            .iter()
+            .filter(|a| matches!(a, TransportAddr::Relay(_)))
+            .cloned()
+            .collect();
+        if relays.is_empty() {
+            return Err(RpcTransportError::Iroh(format!(
+                "direct connect failed ({why}) and the agent advertises no relay"
+            )));
+        }
+        let endpoint = fabric_endpoint(secret_key)?
+            .bind()
+            .await
+            .map_err(|error| RpcTransportError::Iroh(error.to_string()))?;
+        endpoint.online().await;
+        let relay_addr = EndpointAddr { id: addr.id, addrs: relays };
+        let connection = endpoint
+            .connect(relay_addr, ALPN)
+            .await
+            .map_err(|error| RpcTransportError::Iroh(error.to_string()))?;
+        Ok((endpoint, connection))
     }
 
     /// Sends a request and awaits its response on the shared bidi stream.
@@ -386,5 +471,69 @@ impl AgentClient {
         self.connection.close(0u32.into(), b"bye");
         self.endpoint.close().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An address with the given socket addresses plus one relay.
+    fn addr_with_relay(ips: &[&str]) -> EndpointAddr {
+        let id = SecretKey::from_bytes(&[7u8; 32]).public();
+        let mut addrs: std::collections::BTreeSet<TransportAddr> = ips
+            .iter()
+            .map(|ip| TransportAddr::Ip(ip.parse::<std::net::SocketAddr>().unwrap()))
+            .collect();
+        addrs.insert(TransportAddr::Relay("https://relay.example.org./".parse().unwrap()));
+        EndpointAddr { id, addrs }
+    }
+
+    #[test]
+    fn cgnat_keeps_relay() {
+        // CGNAT address: nothing is direct, so the full address (Ip + Relay) comes back
+        let a = addr_with_relay(&["100.64.0.5:4433"]);
+        let p = prefer_direct(a.clone());
+        assert_eq!(p, a);
+        assert_eq!(p.addrs.len(), 2);
+        assert!(p.addrs.contains(&TransportAddr::Ip("100.64.0.5:4433".parse().unwrap())));
+        assert!(p.addrs.iter().any(|t| matches!(t, TransportAddr::Relay(_))));
+
+        // LAN address: relay is stripped, only the direct Ip remains
+        let lan = addr_with_relay(&["10.0.0.1:4433"]);
+        let p = prefer_direct(lan);
+        assert_eq!(p.addrs.len(), 1);
+        assert_eq!(
+            p.addrs.iter().next().unwrap(),
+            &TransportAddr::Ip("10.0.0.1:4433".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn public_ip_is_direct() {
+        // Direct: public IPv4, global IPv6, LAN.
+        assert!(is_direct_ip("8.8.8.8".parse::<std::net::IpAddr>().unwrap()));
+        assert!(is_direct_ip("1.1.1.1".parse::<std::net::IpAddr>().unwrap()));
+        assert!(is_direct_ip("2001:4860:4860::8888".parse::<std::net::IpAddr>().unwrap()));
+        assert!(is_direct_ip("10.0.0.1".parse::<std::net::IpAddr>().unwrap()));
+        assert!(is_direct_ip("192.168.4.10".parse::<std::net::IpAddr>().unwrap()));
+
+        // Not direct: carrier NAT, loopback, link-local, private, unspecified,
+        // multicast, IPv6 loopback/link-local/ULA/multicast.
+        assert!(!is_direct_ip("100.64.0.5".parse::<std::net::IpAddr>().unwrap()));
+        assert!(!is_direct_ip("127.0.0.1".parse::<std::net::IpAddr>().unwrap()));
+        assert!(!is_direct_ip("169.254.1.1".parse::<std::net::IpAddr>().unwrap()));
+        assert!(!is_direct_ip("172.17.0.1".parse::<std::net::IpAddr>().unwrap()));
+        assert!(!is_direct_ip("0.0.0.0".parse::<std::net::IpAddr>().unwrap()));
+        assert!(!is_direct_ip("224.0.0.1".parse::<std::net::IpAddr>().unwrap()));
+        assert!(!is_direct_ip("::1".parse::<std::net::IpAddr>().unwrap()));
+        assert!(!is_direct_ip("fe80::1".parse::<std::net::IpAddr>().unwrap()));
+        assert!(!is_direct_ip("fd00::1".parse::<std::net::IpAddr>().unwrap()));
+        assert!(!is_direct_ip("ff02::1".parse::<std::net::IpAddr>().unwrap()));
+
+        // A public IP is direct now, so the relay is dropped.
+        let a = addr_with_relay(&["8.8.8.8:4433"]);
+        let p = prefer_direct(a);
+        assert_eq!(p.addrs.len(), 1);
     }
 }
